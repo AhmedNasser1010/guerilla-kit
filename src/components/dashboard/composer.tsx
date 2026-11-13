@@ -42,6 +42,7 @@ export function Composer({
   skipPosted,
   onSkipPostedChange,
   onPickCollection,
+  onPickAll,
   collectionRun,
   onStopRun,
 }: {
@@ -60,6 +61,7 @@ export function Composer({
   skipPosted: boolean
   onSkipPostedChange: (v: boolean) => void
   onPickCollection: (collectionId: string) => void
+  onPickAll: () => void
   collectionRun: CollectionRunInfo | null
   onStopRun: () => void
 }) {
@@ -283,6 +285,17 @@ export function Composer({
                   <DropdownMenuContent align="end" className="min-w-56">
                     <DropdownMenuGroup>
                       <DropdownMenuLabel>Post to collection</DropdownMenuLabel>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuItem
+                        onClick={() => onPickAll()}
+                        title="Run one post pass over every collection, back to back"
+                      >
+                        All collections
+                        <span className="ml-auto text-xs text-muted-foreground">
+                          {collections.length}{" "}
+                          {collections.length === 1 ? "collection" : "collections"}
+                        </span>
+                      </DropdownMenuItem>
                       <DropdownMenuSeparator />
                       {collections.map((collection) => (
                         <DropdownMenuItem

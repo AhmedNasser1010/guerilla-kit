@@ -935,16 +935,40 @@ export function Dashboard() {
       return
     }
 
-    runStopRef.current = false
-    const run: CollectionRunInfo = {
-      collectionId: collection.id,
-      name: collection.name,
-      current: 0,
-      total: targets.length,
-      success: 0,
-      failed: 0,
+    await runPostLoop(
+      {
+        collectionId: collection.id,
+        name: collection.name,
+        current: 0,
+        total: targets.length,
+        success: 0,
+        failed: 0,
+        skipped,
+      },
+      targets,
       skipped,
-    }
+      (_stopped, success, failed) => {
+        const skippedLabel = [
+          postedSkipped ? `${postedSkipped} already posted` : "",
+          manualSkipped ? `${manualSkipped} deselected` : "",
+        ]
+          .filter(Boolean)
+          .join(", ")
+        return `Collection "${collection.name}": ${success} posted, ${failed} failed${
+          skippedLabel ? `, ${skipped} skipped (${skippedLabel})` : ""
+        }`
+      }
+    )
+  }
+
+  // Shared sequential posting loop with live progress + stop support
+  async function runPostLoop(
+    run: CollectionRunInfo,
+    targets: Group[],
+    skipped: number,
+    buildSummary: (stopped: boolean, success: number, failed: number) => string
+  ) {
+    runStopRef.current = false
     setCollectionRun(run)
 
     let success = 0
@@ -966,18 +990,82 @@ export function Dashboard() {
 
     setCollectionRun(null)
 
-    const skippedLabel = [
-      postedSkipped ? `${postedSkipped} already posted` : "",
-      manualSkipped ? `${manualSkipped} deselected` : "",
-    ]
-      .filter(Boolean)
-      .join(", ")
-    const summary = `Collection "${collection.name}": ${success} posted, ${failed} failed${
-      skippedLabel ? `, ${skipped} skipped (${skippedLabel})` : ""
-    }`
+    const summary = buildSummary(stopped, success, failed)
     if (stopped) toast.info(summary + " — stopped early")
     else if (failed === 0) toast.success(summary)
     else toast.error(summary)
+  }
+
+  function startPostAll() {
+    endPostPick()
+    void postToAllCollections(skipPosted)
+  }
+
+  // One run covering every collection: groups are deduplicated across
+  // collections and posted in collection order
+  async function postToAllCollections(skipPosted: boolean) {
+    if (collectionRun) return
+    if (!content.trim()) {
+      toast.error("Write your post content first")
+      return
+    }
+    if (collections.length === 0) {
+      toast.error("Create a collection first")
+      return
+    }
+
+    const seen = new Set<string>()
+    const targets: Group[] = []
+    let postedSkipped = 0
+    let duplicates = 0
+    let missing = 0
+    for (const collection of collections) {
+      for (const id of collection.groupIds) {
+        if (seen.has(id)) {
+          duplicates++
+          continue
+        }
+        seen.add(id)
+        const g = allGroups.find((x) => x.id === id)
+        if (!g || hiddenIds[g.id]) missing++
+        else if (skipPosted && postedIds[g.id]) postedSkipped++
+        else targets.push(g)
+      }
+    }
+    const skipped = postedSkipped + duplicates + missing
+
+    if (targets.length === 0) {
+      toast.info(
+        `Nothing to post — every group in your ${collections.length} collections is already posted, hidden, or missing from your list`
+      )
+      return
+    }
+
+    await runPostLoop(
+      {
+        collectionId: "all",
+        name: `All collections (${collections.length})`,
+        current: 0,
+        total: targets.length,
+        success: 0,
+        failed: 0,
+        skipped,
+      },
+      targets,
+      skipped,
+      (_stopped, success, failed) => {
+        const skippedLabel = [
+          postedSkipped ? `${postedSkipped} already posted` : "",
+          duplicates ? `${duplicates} duplicates` : "",
+          missing ? `${missing} hidden/missing` : "",
+        ]
+          .filter(Boolean)
+          .join(", ")
+        return `All ${collections.length} collections: ${success} posted, ${failed} failed${
+          skippedLabel ? `, ${skipped} skipped (${skippedLabel})` : ""
+        }`
+      }
+    )
   }
 
   const visibleGroups = allGroups.filter((g) => !hiddenIds[g.id])
@@ -1165,6 +1253,7 @@ export function Dashboard() {
               skipPosted={skipPosted}
               onSkipPostedChange={setSkipPosted}
               onPickCollection={startPostPick}
+              onPickAll={startPostAll}
               collectionRun={collectionRun}
               onStopRun={stopCollectionRun}
             />
