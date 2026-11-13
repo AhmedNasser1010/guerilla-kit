@@ -39,7 +39,9 @@ export function Composer({
   groupId,
   onClearSelection,
   collections,
-  onPostToCollection,
+  skipPosted,
+  onSkipPostedChange,
+  onPickCollection,
   collectionRun,
   onStopRun,
 }: {
@@ -55,12 +57,13 @@ export function Composer({
   groupId: string | null
   onClearSelection: () => void
   collections: Collection[]
-  onPostToCollection: (collectionId: string, skipPosted: boolean) => void
+  skipPosted: boolean
+  onSkipPostedChange: (v: boolean) => void
+  onPickCollection: (collectionId: string) => void
   collectionRun: CollectionRunInfo | null
   onStopRun: () => void
 }) {
   const fileInputRef = React.useRef<HTMLInputElement>(null)
-  const [skipPosted, setSkipPosted] = React.useState(true)
   const [dir, setDir] = React.useState<"ltr" | "rtl">(() => {
     try {
       return window.localStorage.getItem("draftDir") === "rtl" ? "rtl" : "ltr"
@@ -136,8 +139,8 @@ export function Composer({
         {!groupId && (
           <p className="mb-3 text-sm text-muted-foreground">
             Select a group by clicking <strong>Post</strong> on its card, then
-            publish your content here — or post to a whole collection at once
-            from the button below.
+            publish your content here — or pick a collection below and choose
+            which of its groups to post to.
           </p>
         )}
 
@@ -210,7 +213,7 @@ export function Composer({
               <input
                 type="checkbox"
                 checked={skipPosted}
-                onChange={(e) => setSkipPosted(e.target.checked)}
+                onChange={(e) => onSkipPostedChange(e.target.checked)}
                 className="size-3.5 cursor-pointer accent-primary"
                 aria-label="Skip already-posted groups in collection runs"
               />
@@ -269,7 +272,7 @@ export function Composer({
                         title={
                           collections.length === 0
                             ? "Create a collection from the Collections menu in the toolbar"
-                            : "Post to every group in a collection, one by one"
+                            : "Pick which groups to post to from the list below, then start the run"
                         }
                       />
                     }
@@ -284,9 +287,7 @@ export function Composer({
                       {collections.map((collection) => (
                         <DropdownMenuItem
                           key={collection.id}
-                          onClick={() =>
-                            onPostToCollection(collection.id, skipPosted)
-                          }
+                          onClick={() => onPickCollection(collection.id)}
                         >
                           {collection.name}
                           <span className="ml-auto text-xs text-muted-foreground">

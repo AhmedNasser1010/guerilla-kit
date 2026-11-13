@@ -22,6 +22,7 @@ import {
   Trash2,
   ListChecks,
   FolderPlus,
+  Send,
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
@@ -115,6 +116,9 @@ export function Dashboard() {
   const [activeCollectionId, setActiveCollectionId] = React.useState<string | null>(null)
   const [collectionRun, setCollectionRun] = React.useState<CollectionRunInfo | null>(null)
   const runStopRef = React.useRef(false)
+  const [skipPosted, setSkipPosted] = React.useState(true)
+  const [postPickCollectionId, setPostPickCollectionId] = React.useState<string | null>(null)
+  const prevCollectionFilterRef = React.useRef<string | null>(null)
   const [selectionMode, setSelectionMode] = React.useState(false)
   const [selectedGroupIds, setSelectedGroupIds] = React.useState<Set<string>>(
     () => new Set()
@@ -843,7 +847,49 @@ export function Dashboard() {
     runStopRef.current = true
   }
 
-  async function postToCollection(collectionId: string, skipPosted: boolean) {
+  function startPostPick(collectionId: string) {
+    const collection = collections.find((c) => c.id === collectionId)
+    if (!collection) return
+    prevCollectionFilterRef.current = activeCollectionId
+    setPostPickCollectionId(collectionId)
+    setActiveCollectionId(collectionId)
+    setSelectionMode(true)
+    const visible = new Set(
+      allGroups.filter((g) => !hiddenIds[g.id]).map((g) => g.id)
+    )
+    setSelectedGroupIds(
+      new Set(collection.groupIds.filter((id) => visible.has(id)))
+    )
+  }
+
+  function endPostPick() {
+    setPostPickCollectionId(null)
+    setSelectionMode(false)
+    setSelectedGroupIds(new Set())
+    setActiveCollectionId(prevCollectionFilterRef.current)
+    prevCollectionFilterRef.current = null
+  }
+
+  function confirmPostPick() {
+    const collectionId = postPickCollectionId
+    if (!collectionId) return
+    const collection = collections.find((c) => c.id === collectionId)
+    if (!collection) {
+      endPostPick()
+      return
+    }
+    const skipGroupIds = collection.groupIds.filter(
+      (id) => !selectedGroupIds.has(id)
+    )
+    endPostPick()
+    void postToCollection(collectionId, skipPosted, skipGroupIds)
+  }
+
+  async function postToCollection(
+    collectionId: string,
+    skipPosted: boolean,
+    skipGroupIds: string[] = []
+  ) {
     if (collectionRun) return
     if (!content.trim()) {
       toast.error("Write your post content first")
@@ -864,20 +910,27 @@ export function Dashboard() {
       return
     }
 
+    const skipManual = new Set(skipGroupIds)
     const targets: Group[] = []
-    let skipped = 0
+    let postedSkipped = 0
+    let manualSkipped = 0
     if (skipPosted) {
       members.forEach((g) => {
-        if (postedIds[g.id]) skipped++
+        if (postedIds[g.id]) postedSkipped++
+        else if (skipManual.has(g.id)) manualSkipped++
         else targets.push(g)
       })
     } else {
-      targets.push(...members)
+      members.forEach((g) => {
+        if (skipManual.has(g.id)) manualSkipped++
+        else targets.push(g)
+      })
     }
+    const skipped = postedSkipped + manualSkipped
 
     if (targets.length === 0) {
       toast.info(
-        `All ${members.length} groups in "${collection.name}" are already marked as posted`
+        `Nothing to post in "${collection.name}" — all ${members.length} groups are skipped (already posted or deselected)`
       )
       return
     }
@@ -913,8 +966,14 @@ export function Dashboard() {
 
     setCollectionRun(null)
 
+    const skippedLabel = [
+      postedSkipped ? `${postedSkipped} already posted` : "",
+      manualSkipped ? `${manualSkipped} deselected` : "",
+    ]
+      .filter(Boolean)
+      .join(", ")
     const summary = `Collection "${collection.name}": ${success} posted, ${failed} failed${
-      skipped ? `, ${skipped} skipped (already posted)` : ""
+      skippedLabel ? `, ${skipped} skipped (${skippedLabel})` : ""
     }`
     if (stopped) toast.info(summary + " — stopped early")
     else if (failed === 0) toast.success(summary)
@@ -1103,7 +1162,9 @@ export function Dashboard() {
               groupId={selectedGroupId}
               onClearSelection={() => setSelectedGroupId(null)}
               collections={collections}
-              onPostToCollection={postToCollection}
+              skipPosted={skipPosted}
+              onSkipPostedChange={setSkipPosted}
+              onPickCollection={startPostPick}
               collectionRun={collectionRun}
               onStopRun={stopCollectionRun}
             />
@@ -1329,26 +1390,12 @@ export function Dashboard() {
                   </Button>
                 </div>
 
-                <Button
-                  variant="outline"
-                  size="sm"
-                  aria-pressed={selectionMode}
-                  onClick={() => {
-                    if (selectionMode) exitSelectionMode()
-                    else setSelectionMode(true)
-                  }}
-                  title="Select multiple groups, then add them all to a collection at once"
-                >
-                  <ListChecks />
-                  Select
-                </Button>
-
-                {selectionMode && (
+                {postPickCollectionId ? (
                   <>
                     <Badge
                       variant="secondary"
                       className="tabular-nums"
-                      title="Selected groups"
+                      title="Groups chosen for this collection run"
                     >
                       {selectedGroupIds.size} selected
                     </Badge>
@@ -1361,7 +1408,7 @@ export function Dashboard() {
                           new Set(filteredGroups.map((g) => g.id))
                         )
                       }
-                      title="Select every group matching the current search/filter"
+                      title="Select every group currently shown"
                     >
                       <CheckCircle2 />
                       Select all ({filteredGroups.length})
@@ -1374,52 +1421,115 @@ export function Dashboard() {
                     >
                       Clear
                     </Button>
-                    <DropdownMenu>
-                      <DropdownMenuTrigger
-                        render={
-                          <Button
-                            size="sm"
-                            disabled={
-                              selectedGroupIds.size === 0 ||
-                              collections.length === 0
-                            }
-                            title={
-                              collections.length === 0
-                                ? "Create a collection first from the Collections menu"
-                                : "Add the selected groups to a collection"
-                            }
-                          />
-                        }
-                      >
-                        <FolderPlus />
-                        Add to collection
-                      </DropdownMenuTrigger>
-                      <DropdownMenuContent align="start" className="min-w-56">
-                        <DropdownMenuGroup>
-                          <DropdownMenuLabel>
-                            Add {selectedGroupIds.size} group
-                            {selectedGroupIds.size === 1 ? "" : "s"} to…
-                          </DropdownMenuLabel>
-                          <DropdownMenuSeparator />
-                          {collections.map((collection) => (
-                            <DropdownMenuItem
-                              key={collection.id}
-                              onClick={() =>
-                                addSelectedToCollection(collection.id)
-                              }
-                            >
-                              {collection.name}
-                              <span className="ml-auto text-xs text-muted-foreground">
-                                {collection.groupIds.length}
-                              </span>
-                            </DropdownMenuItem>
-                          ))}
-                        </DropdownMenuGroup>
-                      </DropdownMenuContent>
-                    </DropdownMenu>
-                    <Button variant="ghost" size="sm" onClick={exitSelectionMode}>
-                      Done
+                    <Button
+                      size="sm"
+                      disabled={selectedGroupIds.size === 0}
+                      onClick={confirmPostPick}
+                      title="Post to the selected groups — unselected ones are skipped for this run"
+                    >
+                      <Send />
+                      Post to {selectedGroupIds.size} group
+                      {selectedGroupIds.size === 1 ? "" : "s"}
                     </Button>
+                    <Button variant="ghost" size="sm" onClick={endPostPick}>
+                      Cancel
+                    </Button>
+                  </>
+                ) : (
+                  <>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      aria-pressed={selectionMode}
+                      onClick={() => {
+                        if (selectionMode) exitSelectionMode()
+                        else setSelectionMode(true)
+                      }}
+                      title="Select multiple groups, then add them all to a collection at once"
+                    >
+                      <ListChecks />
+                      Select
+                    </Button>
+
+                    {selectionMode && (
+                      <>
+                        <Badge
+                          variant="secondary"
+                          className="tabular-nums"
+                          title="Selected groups"
+                        >
+                          {selectedGroupIds.size} selected
+                        </Badge>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={filteredGroups.length === 0}
+                          onClick={() =>
+                            setSelectedGroupIds(
+                              new Set(filteredGroups.map((g) => g.id))
+                            )
+                          }
+                          title="Select every group matching the current search/filter"
+                        >
+                          <CheckCircle2 />
+                          Select all ({filteredGroups.length})
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={selectedGroupIds.size === 0}
+                          onClick={() => setSelectedGroupIds(new Set())}
+                        >
+                          Clear
+                        </Button>
+                        <DropdownMenu>
+                          <DropdownMenuTrigger
+                            render={
+                              <Button
+                                size="sm"
+                                disabled={
+                                  selectedGroupIds.size === 0 ||
+                                  collections.length === 0
+                                }
+                                title={
+                                  collections.length === 0
+                                    ? "Create a collection first from the Collections menu"
+                                    : "Add the selected groups to a collection"
+                                }
+                              />
+                            }
+                          >
+                            <FolderPlus />
+                            Add to collection
+                          </DropdownMenuTrigger>
+                          <DropdownMenuContent align="start" className="min-w-56">
+                            <DropdownMenuGroup>
+                              <DropdownMenuLabel>
+                                Add {selectedGroupIds.size} group
+                                {selectedGroupIds.size === 1 ? "" : "s"} to…
+                              </DropdownMenuLabel>
+                              <DropdownMenuSeparator />
+                              {collections.map((collection) => (
+                                <DropdownMenuItem
+                                  key={collection.id}
+                                  onClick={() =>
+                                    addSelectedToCollection(collection.id)
+                                  }
+                                >
+                                  {collection.name}
+                                  <span className="ml-auto text-xs text-muted-foreground">
+                                    {collection.groupIds.length}
+                                  </span>
+                                </DropdownMenuItem>
+                              ))}
+                            </DropdownMenuGroup>
+                          </DropdownMenuContent>
+                        </DropdownMenu>
+                        <Button variant="ghost" size="sm" onClick={exitSelectionMode}>
+                          Done
+                        </Button>
+                      </>
+                    )}
                   </>
                 )}
               </div>
