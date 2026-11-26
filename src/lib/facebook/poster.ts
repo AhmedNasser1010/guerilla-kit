@@ -123,28 +123,65 @@ async function findComposerTrigger(
 // A blue @mention in the composer is NOT text: it is an entity token FB only
 // creates when an entry is picked from the autocomplete popup (opened by
 // typing "@"). Pasting or typing "@Name" without picking a suggestion stays
-// plain text forever. The popup renders as role="option" entries scoped to
-// the composer dialog.
+// plain text forever.
 //
-// The name after "@" is typed word by word; after every word we read the
-// popup and click a suggestion matching what was typed so far. Matching:
-//   - an option whose first line equals the typed name → strong match
-//   - exactly one option whose first line contains the typed name → match
-//     (only once the query is ≥ 4 chars so a short prefix can't misfire)
-// If no popup / no match ever appears, the "@…" text simply stays plain
-// text — exactly the pre-mention behavior — and the name is reported back
-// in the result message.
+// IMPORTANT: the popup is rendered in a PORTAL outside the composer dialog
+// (confirmed against the live DOM: role="listbox"/role="option" are NOT
+// descendants of role="dialog"). Looking for options inside the dialog always
+// finds zero results, so suggestions are searched at document level.
+//
+// The name after "@" is typed word by word; after every word we poll the popup
+// and click a matching suggestion. FB preselects its top result
+// (aria-selected="true"), which is preferred when it matches the typed query.
+// If no popup / no match ever appears, the "@…" text simply stays plain text
+// — exactly the pre-mention behavior — and the name is reported back in the
+// result message.
 // ---------------------------------------------------------------------------
 
-/** The suggestions list debounces after keystrokes; wait before reading it. */
-const MENTION_POPUP_WAIT_MS = Number.parseInt(
-  process.env.FB_MENTION_POPUP_WAIT_MS || "350",
+/**
+ * Max time to wait for the debounced suggestions list after a keystroke.
+ * Uses the existing env var name; the default is now long enough for FB's
+ * slower Arabic typeahead.
+ */
+const MENTION_POPUP_MAX_WAIT_MS = Number.parseInt(
+  process.env.FB_MENTION_POPUP_WAIT_MS || "1500",
   10
 );
+const MENTION_POPUP_POLL_MS = 150;
 // A mention query longer than this will never match — bail out.
 const MENTION_MAX_QUERY_LEN = 64;
 
 const normalizeText = (s: string) => s.replace(/\s+/g, " ").trim();
+
+/** Console diagnostics for mention selection (opt-in via FB_MENTION_DEBUG=1). */
+function mentionDebug(...args: unknown[]): void {
+  if (process.env.FB_MENTION_DEBUG) console.log("[mentions]", ...args);
+}
+
+/**
+ * Comparison form for mention names: strips bidi/zero-width controls, Arabic
+ * diacritics and tatweel, folds alef/ya/ta-marbuta variants and Latin case.
+ */
+function normalizeMentionText(s: string): string {
+  return s
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, "")
+    .replace(/[\u064B-\u065F\u0670]/g, "")
+    .replace(/[أإآٱ]/g, "ا")
+    .replace(/ى/g, "ي")
+    .replace(/ة/g, "ه")
+    .replace(/ـ/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+interface MentionOption {
+  locator: Locator;
+  /** First line of the option — the entity name. */
+  name: string;
+  raw: string;
+  selected: boolean;
+}
 
 interface MentionTypingResult {
   /** Mentions successfully inserted via the autocomplete popup. */
@@ -187,37 +224,71 @@ function parseMentionSegments(text: string): TextSegment[] {
   return segments;
 }
 
-/** Visible role="option" entries of the mention popup, in display order. */
-async function visibleMentionOptions(
-  scope: Locator | Page
-): Promise<Locator[]> {
-  const all = scope.locator('[role="option"]');
+/**
+ * Visible suggestions, searched at document level because FB portals the
+ * popup outside the composer dialog. The option's first line is the entity
+ * name; the remaining lines are subtitles ("Page", "Friend", "صديق", …).
+ */
+async function visibleMentionOptions(page: Page): Promise<MentionOption[]> {
+  const inListbox = page.locator('[role="listbox"] [role="option"]');
+  const all =
+    (await inListbox.count().catch(() => 0)) > 0
+      ? inListbox
+      : page.locator('[role="option"]');
   const count = await all.count().catch(() => 0);
   if (count === 0) return [];
-  const visible: Locator[] = [];
-  for (let i = 0; i < Math.min(count, 12); i++) {
-    const opt = all.nth(i);
-    if (await opt.isVisible().catch(() => false)) visible.push(opt);
+
+  const options: MentionOption[] = [];
+  for (let i = 0; i < Math.min(count, 20); i++) {
+    const locator = all.nth(i);
+    if (!(await locator.isVisible().catch(() => false))) continue;
+    const raw = await locator.innerText().catch(() => "");
+    const name = normalizeText(raw.split("\n")[0] || raw);
+    // "@highlight" is a popup command, not an entity suggestion.
+    if (!name || name.startsWith("@")) continue;
+    const selected =
+      (await locator.getAttribute("aria-selected").catch(() => null)) ===
+      "true";
+    options.push({ locator, name, raw, selected });
   }
-  return visible;
+  return options;
+}
+
+/** Poll briefly for the debounced popup, then return whatever is visible. */
+async function waitForMentionOptions(page: Page): Promise<MentionOption[]> {
+  const deadline = Date.now() + MENTION_POPUP_MAX_WAIT_MS;
+  while (true) {
+    const options = await visibleMentionOptions(page);
+    if (options.length) return options;
+    if (Date.now() >= deadline) return [];
+    await page.waitForTimeout(MENTION_POPUP_POLL_MS);
+  }
 }
 
 /**
  * Picks the suggestion matching the typed query: -1 when nothing matches
- * confidently yet. The option's first line is the entity name; the remaining
- * lines are subtitles ("Page", "Friend", "صديق", …).
+ * confidently yet. FB preselects its top result (aria-selected); prefer it
+ * when it matches, otherwise take the first prefix match (the top result).
+ * A unique substring match is the fallback for reordered/translated names.
  */
-function pickMentionOption(optionTexts: string[], query: string): number {
-  const nq = normalizeText(query);
+function pickMentionOption(options: MentionOption[], query: string): number {
+  const nq = normalizeMentionText(query);
   if (nq.length < 2) return -1;
-  const firstLines = optionTexts.map((t) => normalizeText(t.split("\n")[0] || t));
-  const exact = firstLines.findIndex((line) => line === nq);
+  const names = options.map((o) => normalizeMentionText(o.name));
+  const matches = (name: string) =>
+    name === nq || name.startsWith(nq) || name.includes(nq);
+
+  const selected = options.findIndex((o, i) => o.selected && matches(names[i]));
+  if (selected !== -1) return selected;
+  const exact = names.findIndex((name) => name === nq);
   if (exact !== -1) return exact;
+  const prefix = names.findIndex((name) => name.startsWith(nq));
+  if (prefix !== -1) return prefix;
   const hits: number[] = [];
-  firstLines.forEach((line, i) => {
-    if (line.includes(nq)) hits.push(i);
+  names.forEach((name, i) => {
+    if (name.includes(nq)) hits.push(i);
   });
-  if (hits.length === 1 && nq.length >= 4) return hits[0];
+  if (hits.length === 1) return hits[0];
   return -1;
 }
 
@@ -240,7 +311,6 @@ async function typeMentionRemainder(
  */
 async function typeMention(
   page: Page,
-  scope: Locator | Page,
   textbox: Locator,
   name: string,
   typeDelayMs: number
@@ -256,23 +326,28 @@ async function typeMention(
     if (!q || q === lastQ) continue; // whitespace-only progress: nothing new to match
     lastQ = q;
 
-    await page.waitForTimeout(MENTION_POPUP_WAIT_MS);
-    const options = await visibleMentionOptions(scope);
+    const options = await waitForMentionOptions(page);
+    mentionDebug(
+      "query:",
+      JSON.stringify(q),
+      "options:",
+      options.map((o) => `${o.selected ? "*" : " "} ${o.name}`)
+    );
     if (options.length === 0) {
-      // No suggestions at all: mentions are unavailable here, or the query
-      // filtered the list to nothing. Keep the text as-is (plain).
-      if (q.length >= 3) {
+      // The popup hasn't appeared (or filtered everything out). Keep typing
+      // the following words and re-check — bailing after the first word is
+      // what left "@زاجل…" as plain text.
+      if (q.length > MENTION_MAX_QUERY_LEN) {
         await typeMentionRemainder(textbox, parts, i + 1, typeDelayMs);
         return false;
       }
       continue;
     }
-    const texts = await Promise.all(
-      options.map((opt) => opt.innerText().catch(() => ""))
-    );
-    const idx = pickMentionOption(texts, q);
+
+    const idx = pickMentionOption(options, q);
     if (idx !== -1) {
-      await options[idx].click();
+      mentionDebug("clicking", idx, options[idx].name);
+      await options[idx].locator.click();
       // Let the editor swap the typed "@query" for the mention token.
       await page.waitForTimeout(300);
       return true;
@@ -314,7 +389,6 @@ async function pasteSegment(page: Page, segment: string): Promise<boolean> {
  */
 async function typeComposerText(
   page: Page,
-  scope: Locator | Page,
   textbox: Locator,
   text: string,
   clipboardOk: boolean
@@ -348,13 +422,7 @@ async function typeComposerText(
       }
     } else {
       await textbox.pressSequentially("@", { delay: typeDelayMs });
-      const ok = await typeMention(
-        page,
-        scope,
-        textbox,
-        segment.value,
-        typeDelayMs
-      );
+      const ok = await typeMention(page, textbox, segment.value, typeDelayMs);
       if (ok) {
         result.inserted++;
       } else {
@@ -564,14 +632,7 @@ export async function postToGroup(
     // Type the post segment by segment so "@Name" tokens can be turned into
     // real mentions through FB's autocomplete popup. Pasting "@Name" only
     // ever produces plain text — see the Mentions block below.
-    const mentionScope = dialogVisible ? dialog : page;
-    const mention = await typeComposerText(
-      page,
-      mentionScope,
-      textbox,
-      text,
-      clipboardOk
-    );
+    const mention = await typeComposerText(page, textbox, text, clipboardOk);
     const mentionNote = mention.failed.length
       ? ` Note: ${mention.failed.length} @mention(s) had no matching suggestion and were published as plain text: ${mention.failed.join(" | ")}`
       : "";
