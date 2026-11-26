@@ -89,6 +89,11 @@ import {
 
 type GroupFilter = "all" | "posted" | "remaining"
 
+interface PostOutcome {
+  ok: boolean
+  rateLimited?: boolean
+}
+
 type CollectionDialogMode =
   | { kind: "closed" }
   | { kind: "create" }
@@ -670,7 +675,7 @@ export function Dashboard() {
     return [...groups, ...manualGroups.filter((g) => !ids.has(g.id))]
   }, [groups, manualGroups])
 
-  async function doPost(group: Group): Promise<boolean> {
+  async function doPost(group: Group): Promise<PostOutcome> {
     setPostStatuses((prev) => ({
       ...prev,
       [group.id]: { groupId: group.id, status: "loading" },
@@ -701,7 +706,7 @@ export function Dashboard() {
           },
         }))
         toast.error(result.error || "Failed to post")
-        return false
+        return { ok: false }
       }
 
       if (result.success) {
@@ -714,26 +719,32 @@ export function Dashboard() {
           },
         }))
         toast.success("Post published to " + group.name)
-        return true
-      } else {
-        setPostStatuses((prev) => ({
-          ...prev,
-          [group.id]: {
-            groupId: group.id,
-            status: "error",
-            message: result.message,
-          },
-        }))
-        toast.error(result.message || "Failed to post")
-        return false
+        return { ok: true }
       }
+
+      setPostStatuses((prev) => ({
+        ...prev,
+        [group.id]: {
+          groupId: group.id,
+          status: "error",
+          message: result.message,
+        },
+      }))
+      // Facebook's own posting limit is not a per-group problem: continuing
+      // would just fail every remaining group and deepen the restriction.
+      if (result.kind === "rate_limited") {
+        toast.error("Facebook rate limit reached — posting stopped. Wait before trying again.")
+        return { ok: false, rateLimited: true }
+      }
+      toast.error(result.message || "Failed to post")
+      return { ok: false }
     } catch {
       setPostStatuses((prev) => ({
         ...prev,
         [group.id]: { groupId: group.id, status: "error", message: "Network error" },
       }))
       toast.error("Network error while posting")
-      return false
+      return { ok: false }
     }
   }
 
@@ -974,15 +985,25 @@ export function Dashboard() {
     let success = 0
     let failed = 0
     let stopped = false
+    let rateLimited = false
     for (let i = 0; i < targets.length; i++) {
       if (runStopRef.current) {
         stopped = true
         break
       }
       setCollectionRun((prev) => (prev ? { ...prev, current: i + 1 } : prev))
-      const ok = await doPost(targets[i])
-      if (ok) success++
-      else failed++
+      const outcome = await doPost(targets[i])
+      if (outcome.ok) {
+        success++
+      } else {
+        failed++
+        if (outcome.rateLimited) {
+          // Stop immediately: every further attempt would hit the same limit
+          // and can extend it. The remaining groups stay unposted.
+          rateLimited = true
+          break
+        }
+      }
       setCollectionRun((prev) =>
         prev ? { ...prev, success, failed, skipped } : prev
       )
@@ -990,8 +1011,15 @@ export function Dashboard() {
 
     setCollectionRun(null)
 
-    const summary = buildSummary(stopped, success, failed)
-    if (stopped) toast.info(summary + " — stopped early")
+    const summary = buildSummary(stopped || rateLimited, success, failed)
+    if (rateLimited) {
+      const remaining = targets.length - success - failed
+      toast.error(
+        `${summary} — stopped: Facebook rate limit reached. ${remaining} group${
+          remaining === 1 ? "" : "s"
+        } not attempted; wait before posting again.`
+      )
+    } else if (stopped) toast.info(summary + " — stopped early")
     else if (failed === 0) toast.success(summary)
     else toast.error(summary)
   }

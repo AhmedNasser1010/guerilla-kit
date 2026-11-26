@@ -5,6 +5,64 @@ import type { BrowserContext, Locator, Page } from "playwright";
 export interface PostResult {
   success: boolean;
   message: string;
+  /** Set when Facebook itself refused the action because of its posting limit. */
+  kind?: "rate_limited";
+}
+
+// Facebook shows a notice in the composer (or right after submitting) when the
+// account has posted too often: "We limit how often you can post, comment or
+// do other things ... help protect the community from spam ... try again
+// later". It can replace the composer trigger entirely, so without an explicit
+// check it is misreported as "Could not find the post composer" and the caller
+// keeps retrying — which makes the restriction worse.
+const RATE_LIMIT_EN_RE =
+  /we limit how often you can post|limit how often you can (?:post|comment|do other things)|help protect the community from spam/i;
+
+const RATE_LIMIT_MESSAGE =
+  "Facebook has temporarily limited your posting. Wait a while before trying again.";
+
+/**
+ * Matches the English notice and its Arabic rendering. Arabic diacritics and
+ * zero-width controls are stripped first so both "نقيد" and "نَقَيِّد" match.
+ * The Arabic side requires a restriction word AND a community/posting word to
+ * avoid flagging ordinary feed text that merely mentions "عدد المنشورات".
+ */
+function isRateLimitText(raw: string): boolean {
+  const text = raw
+    .replace(/[\u064B-\u065F\u0670\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFFـ]/g, "")
+    .replace(/\s+/g, " ");
+  if (RATE_LIMIT_EN_RE.test(text)) return true;
+  const restriction =
+    /نحن نقيد|نقيد عدد|تقييد عدد|يتم تقييد|تقييد.{0,30}عدد المنشورات/.test(
+      text
+    );
+  const context = /المجتمع|المزعجات|الإزعاج|الرسائل غير المرغوب/.test(text);
+  return restriction && context;
+}
+
+/**
+ * Looks for the limit notice in the small UI surfaces that render it (alerts,
+ * status messages, the composer dialog) and, as a fallback, in the whole page.
+ * Best-effort: a check that fails is simply treated as "no notice".
+ */
+async function hasRateLimitNotice(page: Page): Promise<boolean> {
+  for (const selector of [
+    '[role="alert"]',
+    '[role="status"]',
+    '[role="dialog"]',
+    "body",
+  ]) {
+    const loc = page.locator(selector);
+    const count = await loc.count().catch(() => 0);
+    for (let i = 0; i < Math.min(count, 5); i++) {
+      const text = await loc
+        .nth(i)
+        .textContent({ timeout: 1000 })
+        .catch(() => "");
+      if (text && isRateLimitText(text)) return true;
+    }
+  }
+  return false;
 }
 
 // Per-post comment boxes must NEVER be treated as the group composer. Their
@@ -452,6 +510,16 @@ export async function postToGroup(
     if (url.includes("login") || url.includes("checkpoint")) {
       return { success: false, message: "Not logged in to Facebook" };
     }
+    // When the limit is active FB often replaces the composer trigger with
+    // this notice. Catch it here so we never spend 45s hunting for a composer
+    // that isn't there (or report a misleading permission error).
+    if (await hasRateLimitNotice(page)) {
+      return {
+        success: false,
+        kind: "rate_limited",
+        message: RATE_LIMIT_MESSAGE,
+      };
+    }
     await dumpHtml(page, "group-page");
 
     // The composer trigger can appear in several forms depending on FB layout:
@@ -486,6 +554,15 @@ export async function postToGroup(
       const url = page.url();
       if (url.includes("login") || url.includes("checkpoint")) {
         return { success: false, message: "Not logged in to Facebook" };
+      }
+      // A reload during the wait can surface the notice even when the page
+      // looked normal on first load.
+      if (await hasRateLimitNotice(page)) {
+        return {
+          success: false,
+          kind: "rate_limited",
+          message: RATE_LIMIT_MESSAGE,
+        };
       }
       // Gather page hints to help diagnose why the composer wasn't found.
       // Deliberately match specific FB UI strings only — generic words like
@@ -591,6 +668,16 @@ export async function postToGroup(
         success: false,
         message:
           "Refused to post: only a comment box was found, not the group composer.",
+      };
+    }
+
+    // The notice can also land inside the composer itself, with a textbox that
+    // accepts typing but will never submit. Check before spending time typing.
+    if (await hasRateLimitNotice(page)) {
+      return {
+        success: false,
+        kind: "rate_limited",
+        message: RATE_LIMIT_MESSAGE,
       };
     }
 
@@ -720,6 +807,16 @@ export async function postToGroup(
     let lastStatus = "";
     while (Date.now() < deadline) {
       await page.waitForTimeout(1500);
+
+      // The notice may only appear after the submit click. Detect it before
+      // the generic error check so callers can stop the whole run.
+      if (await hasRateLimitNotice(page)) {
+        return {
+          success: false,
+          kind: "rate_limited",
+          message: RATE_LIMIT_MESSAGE,
+        };
+      }
 
       // Fast non-blocking check is intended here — we poll on an interval.
       const dialogStillVisible = await dialog.isVisible().catch(() => false);

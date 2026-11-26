@@ -106,5 +106,6 @@ src/
 ## Notes & Caveats
 
 - This tool automates posting via a real browser using your own account. Use responsibly — excessive automated posting may violate Facebook's Terms of Service and could risk account restrictions.
+- If Facebook shows its "we limit how often you can post" notice, the current collection run stops immediately and the remaining groups are left unposted. Wait for the limit to clear, then re-run the collection with "skip posted" enabled.
 - Facebook's UI changes frequently; scraping/posting selectors may need updating when that happens.
 
