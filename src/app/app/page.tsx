@@ -1,5 +1,5 @@
-import { Dashboard } from "@/components/dashboard";
+import { AppTools } from "@/components/app-tools";
 
 export default function AppPage() {
-  return <Dashboard />;
+  return <AppTools />;
 }

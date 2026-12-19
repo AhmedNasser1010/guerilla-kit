@@ -80,3 +80,32 @@ export const EMPTY_CACHE: CacheData = {
   lastUpdated: null,
   selectedPageId: null,
 };
+
+export interface FacebookComment {
+  id: string;
+  authorName: string;
+  authorProfileUrl: string;
+  text: string;
+  publishedAt: string;
+  likes: string;
+  replyCount: string;
+  isReply: boolean;
+  parentAuthor: string;
+  commentUrl: string;
+  mediaUrl: string;
+}
+
+export interface CommentExportRow {
+  index: number;
+  authorName: string;
+  authorProfileUrl: string;
+  text: string;
+  publishedAt: string;
+  likes: string;
+  replyCount: string;
+  isReply: boolean;
+  parentAuthor: string;
+  commentUrl: string;
+  mediaUrl: string;
+  postUrl: string;
+}
